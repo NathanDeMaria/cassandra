@@ -8,6 +8,7 @@
     python jobs.py publish --league mens
     python jobs.py submit --league mens           # launch the whole DAG
     python jobs.py picks                          # email new Kalshi picks
+    python jobs.py tmv_submit --call chain --league womens   # a TMV step
 
 Every stage is independently runnable, which is the point: a job definition
 per stage means "re-publish mens without re-optimizing anything" is a job
@@ -877,6 +878,102 @@ class Jobs:
         """
         asyncio.run(_player_ratings(_as_list(league), index, today))
 
+    def tmv(
+        self,
+        call: str,
+        league: str,
+        run: str,
+        kwargs: str | dict | None = None,
+        grid: str | list | None = None,
+        rev: str | None = None,
+        extra: str | dict | None = None,
+        index: int | None = None,
+    ) -> None:
+        """Run one ten-minute-version step (`ten_minute_version.build.<call>`)
+        on the work snapshot in s3, and stage what it writes under
+        `ten-minute-version/staging/<run>/` (`cassandra.tmv_job`). An array
+        child runs the grid's entry at its index over `--kwargs`. Submitted by
+        `tmv_submit`; runnable by hand with credentials, as any stage is."""
+        from cassandra import tmv_job
+
+        staged = asyncio.run(
+            tmv_job.run(
+                _bucket(),
+                call,
+                league,
+                _json_arg(kwargs) or {},
+                run,
+                grid=_json_arg(grid),
+                index=manifest.array_index(index) if grid else None,
+                rev=rev,
+                extra=_json_arg(extra),
+            )
+        )
+        for key in staged:
+            print(f"staged s3://{_bucket()}/{key}")
+
+    def tmv_submit(
+        self,
+        call: str,
+        league: str,
+        kwargs: str | dict | None = None,
+        grid: str | list | None = None,
+        rev: str | None = None,
+        extra: str | dict | None = None,
+        run: str | None = None,
+        dry_run: bool = False,
+        job_queue: str | None = None,
+        job_definition: str | None = None,
+    ) -> None:
+        """Submit `tmv` to Batch: one job, or an array of one child per entry
+        of `--grid` (a JSON list of keyword arguments, each over `--kwargs`).
+        `--rev` runs a ten-minute-version commit instead of the pinned one;
+        `--extra` is a JSON map of more s3 keys to copy down (key -> path in
+        the work dir). See `cassandra.tmv_job`."""
+        from cassandra import tmv_job
+
+        parsed = _json_arg(grid)
+        name = run or tmv_job.default_run_name(call, league)
+        command = tmv_job.job_command(
+            call,
+            league,
+            _json_arg(kwargs) or {},
+            name,
+            grid=parsed,
+            rev=rev,
+            extra=_json_arg(extra),
+        )
+        job_id = asyncio.run(
+            tmv_job.submit(
+                _job_definition("TMV", job_definition),
+                job_queue or _default_queue(),
+                command,
+                f"cassandra-tmv-{call.replace('_', '-')}-{league}",
+                len(parsed) if parsed else 1,
+                dry_run,
+            )
+        )
+        print(f"{job_id}  run {name}: s3://{_bucket()}/{tmv_job.STAGING_PREFIX}{name}/")
+
+    def tmv_push(
+        self,
+        league: list[str] | str | None = None,
+        checkout: str = str(
+            Path.home() / ".cassandra" / "repos" / "ten-minute-version"
+        ),
+    ) -> None:
+        """From a laptop: sync a ten-minute-version checkout's stints and
+        chain-weeks tables up to the work snapshot the `tmv` jobs read. Run it
+        after rebuilding them (`make seasons`, `chain_weeks` there)."""
+        import subprocess
+
+        from cassandra import tmv_job
+
+        for one in _as_list(league) or ["mens", "womens"]:
+            for command in tmv_job.push_commands(_bucket(), one, Path(checkout)):
+                print(" ".join(command), flush=True)
+                subprocess.run(command, check=True)
+
     def sweeps(self, league: str) -> None:
         """Both play-by-play sweeps a bet reads, EPA then quarterbacks, in one
         container: what a final submits.
@@ -1059,6 +1156,14 @@ def _as_list(value: list[str] | str | None) -> list[str] | None:
     if isinstance(value, str):
         return [value]
     return list(value)
+
+
+def _json_arg(value):
+    """A JSON argument as fire hands it over: already parsed, when it reads
+    the text as a Python literal, or still a string when it doesn't."""
+    if value is None or not isinstance(value, str):
+        return value
+    return json.loads(value)
 
 
 def _job_definition(stage: str, override: str | None) -> str:

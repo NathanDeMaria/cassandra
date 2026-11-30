@@ -70,6 +70,18 @@ variable "player_ratings_memory" {
   default     = 6144
 }
 
+variable "tmv_memory" {
+  description = "MiB for a ten-minute-version job (`cassandra-tmv`). The heaviest is a mens team-ratings backfill, ~9 GB virtual and 7.5 GB resident at its peak on a laptop; a chain test is 4-7 GB. 14336 places on an m*.xlarge."
+  type        = number
+  default     = 14336
+}
+
+variable "tmv_timeout_seconds" {
+  description = "Per-attempt limit for a ten-minute-version job. A mens backfill ran ~3.5 hours on a laptop sharing its cores; 8 hours leaves room for a slower instance without letting a hung one run all day."
+  type        = number
+  default     = 28800
+}
+
 variable "qb_out_memory" {
   description = "MiB for a qb-out child. It reads the same weekly play-by-play the other two sweeps do, but keeps only a starter's name and a set of ball-carriers per team per game, so it needs far less than either -- the parquet for one week is the high-water mark, not anything it accumulates."
   type        = number
