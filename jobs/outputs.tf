@@ -8,6 +8,11 @@ output "job_definitions" {
   value       = local.job_definitions
 }
 
+output "tmv_job_definition" {
+  description = "The definition `jobs.py tmv_submit` submits ten-minute-version's steps to"
+  value       = module.tmv.name
+}
+
 output "launcher_job_definition" {
   description = "The definition the schedules submit"
   value       = module.launcher.name

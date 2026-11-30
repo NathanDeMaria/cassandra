@@ -236,4 +236,17 @@ submit:
 	uv run python jobs.py submit $(ARGS)
 
 
-.PHONY: login report diagnose team-seasons evidence betting picks bet pause resume autobet push-overrides picks-status polymarket-probe positions account-value account-review ledger publish build push manifest _ecr_login submit
+# ten-minute-version's slow steps on Batch instead of a laptop
+# (cassandra/tmv_job.py). `tmv-push` syncs the local checkout's stints and
+# chain-weeks tables to the work snapshot the jobs read; `tmv` submits one,
+# staged under s3 ten-minute-version/staging/<run>/, e.g.
+#   make tmv ARGS="--call team_ratings --league mens --kwargs '{\"out\": \"out\"}'"
+#   make tmv ARGS="--call chain --league womens --grid '[{\"gap\": 1}, {\"gap\": 3}]'"
+tmv-push:
+	uv run python jobs.py tmv_push $(ARGS)
+
+tmv:
+	uv run python jobs.py tmv_submit $(ARGS)
+
+
+.PHONY: login report diagnose team-seasons evidence betting picks bet pause resume autobet push-overrides picks-status polymarket-probe positions account-value account-review ledger publish build push manifest _ecr_login submit tmv-push tmv

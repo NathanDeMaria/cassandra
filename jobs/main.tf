@@ -294,6 +294,32 @@ module "player_ratings" {
   environment_variables = local.job_environment
 }
 
+# ten-minute-version's slow steps -- a league's team-ratings backfill, a live
+# kit, a chain test per setting -- run here instead of on a laptop, submitted
+# by hand (`jobs.py tmv_submit`) rather than by the launcher, so it isn't in
+# `job_definitions`. Each copies its inputs from the work snapshot in s3 and
+# stages what it writes under `ten-minute-version/staging/`; nothing it writes
+# is a key anything live reads. See `cassandra.tmv_job`.
+#
+# Two vCPUs, the shape every other definition here uses, and memory for the
+# heaviest: a mens backfill peaked at ~9 GB virtual on a laptop. 14336 MiB
+# places on an m*.xlarge (16 GiB less the agent's share). Two retries, since a
+# spot reclaim of a four-hour backfill should cost a rerun, not a person.
+module "tmv" {
+  source = "git::https://github.com/NathanDeMaria/aws-batch-optimization.git//infra/modules/batch_job?ref=main"
+
+  job_name           = "cassandra-tmv"
+  image              = local.image
+  command            = ["tmv"]
+  execution_role_arn = local.shared.batch_execution_role_arn
+  job_role_arn       = aws_iam_role.job.arn
+  memory             = var.tmv_memory
+  retry_attempts     = 2
+  timeout_seconds    = var.tmv_timeout_seconds
+
+  environment_variables = local.job_environment
+}
+
 module "optimize" {
   source = "git::https://github.com/NathanDeMaria/aws-batch-optimization.git//infra/modules/batch_job?ref=main"
 
