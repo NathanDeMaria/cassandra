@@ -238,7 +238,8 @@ submit:
 
 # ten-minute-version's slow steps on Batch instead of a laptop
 # (cassandra/tmv_job.py). `tmv-push` syncs the local checkout's stints and
-# chain-weeks tables to the work snapshot the jobs read; `tmv` submits one,
+# chain-weeks tables to the work snapshot the jobs read (or `tmv-rebuild`,
+# below, makes it in the cloud); `tmv` submits one,
 # staged under s3 ten-minute-version/staging/<run>/, e.g.
 #   make tmv ARGS="--call team_ratings --league mens --kwargs '{\"out\": \"out\"}'"
 #   make tmv ARGS="--call chain --league womens --grid '[{\"gap\": 1}, {\"gap\": 3}]'"
@@ -248,5 +249,12 @@ tmv-push:
 tmv:
 	uv run python jobs.py tmv_submit $(ARGS)
 
+# Rebuild the work snapshot itself from endgame's plays and summaries in s3,
+# instead of pushing a laptop's: one child per season for its tables, then a
+# job after them for every season's ratings and the chain's weekly cache, e.g.
+#   make tmv-rebuild ARGS="--league mens"
+tmv-rebuild:
+	uv run python jobs.py tmv_rebuild $(ARGS)
 
-.PHONY: login report diagnose team-seasons evidence betting picks bet pause resume autobet push-overrides picks-status polymarket-probe positions account-value account-review ledger publish build push manifest _ecr_login submit tmv-push tmv
+
+.PHONY: login report diagnose team-seasons evidence betting picks bet pause resume autobet push-overrides picks-status polymarket-probe positions account-value account-review ledger publish build push manifest _ecr_login submit tmv-push tmv tmv-rebuild
