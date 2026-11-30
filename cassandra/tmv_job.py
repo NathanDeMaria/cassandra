@@ -13,27 +13,34 @@ Here each is one `cassandra-tmv` job, or one child of an array:
     python jobs.py tmv_submit --call chain --league womens \\
         --grid '[{"conference_penalty": 1000}, {"conference_penalty": 3000}]'
     python jobs.py tmv_submit --call chain --league mens --rev <commit>
+    python jobs.py tmv_rebuild --league mens        # the work snapshot, from plays
 
-A job
+A job runs `steps`, one or more `ten_minute_version.build` functions in order
+in one work dir (`--call` is a step of one). It
 
 1. installs ten-minute-version at `rev`, if one is given, over the image's
    pinned one -- `--no-deps`, so what the two share stays at cassandra's pins
    -- which is how a branch is tested before cassandra pins it;
-2. copies its inputs down into a work dir laid out as ten-minute-version's
-   own checkout is (`inputs`);
-3. calls `ten_minute_version.build.<call>(**kwargs)` there, in a subprocess, so
-   the installed rev is the one imported;
-4. uploads every file the call wrote or changed under the work dir to
+2. copies down what its steps read (`inputs`, by `READS`), less what an earlier
+   step makes (`MAKES`), into a work dir laid out as ten-minute-version's own
+   checkout is -- just the child's season, when its arguments name one;
+3. runs the steps in a subprocess, so the installed rev is the one imported,
+   each with the job's arguments (`--kwargs`, then the child's grid entry)
+   that its signature takes, then its own;
+4. uploads every file the steps wrote or changed under the work dir to
    `ten-minute-version/staging/<run>/` (`<run>/<index>/` for an array child),
-   with the settings it ran (`settings.json`).
+   with the settings it ran (`settings.json`) -- or, with `to_work`, the stints
+   and chain-weeks tables among them to the work snapshot instead.
+
+The work snapshot (`WORK_PREFIX`) is the stints and chain-weeks tables every
+other job reads. `tmv_rebuild` makes it from endgame's plays and summaries in
+s3: one child per season builds that season's tables (`SEASON_STEPS`), then
+one job, waiting on all of them, rates every season and caches the chain's
+weeks (`league_steps`). `make tmv-push` still syncs a laptop's instead.
 
 Nothing here writes a key anything live reads. A kit or a player-ratings file
 goes live when a person copies it from staging to `ten-minute-version/live/`
-or `cassandra/predictor/data/`.
-
-The work snapshot under `WORK_PREFIX` is the laptop checkout's stints and
-chain-weeks tables, pushed by `make tmv-push` whenever they're rebuilt:
-building them from the plays is a few hours of its own, and not yet a job.
+or `cassandra/predictor/data/`; the work snapshot is read by these jobs alone.
 """
 
 import asyncio
@@ -55,38 +62,107 @@ REPOSITORY = "NathanDeMaria/ten-minute-version"
 WORK_PREFIX = "ten-minute-version/work/"
 STAGING_PREFIX = "ten-minute-version/staging/"
 
-# What a call reads besides the stints and chain-weeks tables and the recruits,
-# which every call gets: the summaries (thousands of small files a league, the
-# slowest copy) only for the calls that read them.
-_NEEDS_SUMMARIES = frozenset({"team_ratings", "live_kit", "morning", "live", "luck"})
+# A step: a `ten_minute_version.build` function and its own keyword arguments.
+Step = tuple[str, Mapping]
 
-_CONCURRENCY = 16
+# What each step reads, as the input groups `_group` lays out. A step not here
+# reads everything but the plays.
+READS: dict[str, frozenset[str]] = {
+    "stints": frozenset({"plays", "summaries"}),
+    "context": frozenset({"summaries"}),
+    "estimated": frozenset({"plays", "summaries", "tables"}),
+    "events": frozenset({"plays", "summaries", "tables"}),
+    "minutes": frozenset({"summaries"}),
+    "season_ratings": frozenset({"tables", "summaries"}),
+    "chain_weeks": frozenset({"tables", "summaries"}),
+    "chain": frozenset({"tables", "chain-weeks", "recruits"}),
+}
+_EVERYTHING = frozenset({"tables", "chain-weeks", "recruits", "summaries"})
+# What each step makes, which a later step in the same job reads from the work
+# dir rather than from s3.
+MAKES: dict[str, frozenset[str]] = {
+    "stints": frozenset({"tables"}),
+    "chain_weeks": frozenset({"chain-weeks"}),
+}
+# What `to_work` sends to the work snapshot instead of staging.
+_WORK_FOLDERS = ("stints/", "chain-weeks/")
+
+# A season's tables, from its plays and summaries: `make seasons` in
+# ten-minute-version, one season.
+SEASON_STEPS: tuple[Step, ...] = tuple(
+    (name, {}) for name in ("stints", "context", "estimated", "events", "minutes")
+)
+
+_CONCURRENCY = 64
 _CHUNK = 8 * 1024 * 1024
 
 
+def league_steps(first: int, last: int, weeks: int = 24) -> tuple[Step, ...]:
+    """Every season's ratings and the chain's weekly cache, after each season's
+    tables. `weeks` 24, not `chain_weeks`'s 16: `team_ratings` needs the cuts
+    to reach a season's end."""
+    span = {"first": first, "last": last}
+    return (("season_ratings", span), ("chain_weeks", {**span, "weeks": weeks}))
+
+
+def _group(name: str, league: str, season: int | None) -> tuple[str, str]:
+    """An input group's s3 key and its path in the work dir; one season's
+    part of it if `season` is given and the group is by season."""
+    by_season = season is not None
+    match name:
+        case "plays":
+            key = f"processed/basketball_plays/league={league}/"
+            local = f"plays/league={league}/"
+            suffix = f"season={season}/"
+        case "summaries":
+            key, local, suffix = (
+                f"summaries/ncaabb/{league}/",
+                f"summaries/{league}/",
+                f"{season}/",
+            )
+        case "tables":
+            key = f"{WORK_PREFIX}stints/league={league}/"
+            local = f"stints/league={league}/"
+            suffix = f"season={season}/"
+        case "chain-weeks":
+            key = f"{WORK_PREFIX}chain-weeks/league={league}/"
+            local, suffix, by_season = f"chain-weeks/league={league}/", "", False
+        case "recruits":
+            return (
+                f"so-high-school/ncaabb/{league}/recruits.csv",
+                f"recruits/{league}/recruits.csv",
+            )
+        case _:
+            raise ValueError(f"no input group {name}")
+    return (key + suffix, local + suffix) if by_season else (key, local)
+
+
 def inputs(
-    league: str, call: str, extra: Mapping[str, str] | None = None
+    league: str,
+    steps: Sequence[Step],
+    season: int | None = None,
+    extra: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Each s3 key a call reads -- a prefix if it ends in "/" -- and where under
-    the work dir it goes, as ten-minute-version's checkout has it. `extra` adds
-    to them: a `live_kit` reads the league's player-ratings file under
-    `team-ratings/`, from staging when it's a new backfill's."""
-    found = {
-        f"{WORK_PREFIX}stints/league={league}/": f"stints/league={league}/",
-        f"{WORK_PREFIX}chain-weeks/league={league}/": f"chain-weeks/league={league}/",
-        f"so-high-school/ncaabb/{league}/recruits.csv": (
-            f"recruits/{league}/recruits.csv"
-        ),
-    }
-    if call in _NEEDS_SUMMARIES:
-        found[f"summaries/ncaabb/{league}/"] = f"summaries/{league}/"
+    """Each s3 key the steps read -- a prefix if it ends in "/" -- and where under
+    the work dir it goes, as ten-minute-version's checkout has it; what an
+    earlier step makes isn't copied. `extra` adds to them: a `live_kit` reads
+    the league's player-ratings file under `team-ratings/`, from staging when
+    it's a new backfill's."""
+    groups: list[str] = []
+    made: set[str] = set()
+    for name, _ in steps:
+        for group in sorted(READS.get(name, _EVERYTHING) - made):
+            if group not in groups:
+                groups.append(group)
+        made |= MAKES.get(name, frozenset())
+    found = dict(_group(g, league, season) for g in groups)
     return found | dict(extra or {})
 
 
 def child_kwargs(
     kwargs: Mapping, grid: Sequence[Mapping] | None, index: int | None, league: str
 ) -> dict:
-    """The keyword arguments one job calls with: `kwargs`, then the grid's
+    """The keyword arguments one job runs with: `kwargs`, then the grid's
     `index`th entry over them, and the league unless either names one."""
     found = {"league": league, **kwargs}
     if grid:
@@ -99,6 +175,15 @@ def child_kwargs(
 def staging_prefix(run: str, index: int | None) -> str:
     """Where a job's outputs go: the run's, or its child's within an array."""
     return f"{STAGING_PREFIX}{run}/" + ("" if index is None else f"{index}/")
+
+
+def destinations(files: Sequence[str], prefix: str, to_work: bool) -> dict[str, str]:
+    """Each written file's key: under `prefix`, or the work snapshot's for the
+    stints and chain-weeks tables when `to_work`."""
+    return {
+        f: (WORK_PREFIX + f if to_work and f.startswith(_WORK_FOLDERS) else prefix + f)
+        for f in files
+    }
 
 
 def snapshot(root: Path) -> dict[str, tuple[int, int]]:
@@ -115,7 +200,7 @@ def changed(
     before: Mapping[str, tuple[int, int]], after: Mapping[str, tuple[int, int]]
 ) -> list[str]:
     """The files `after` has that `before` didn't, or has with a new size or
-    time: what the call wrote."""
+    time: what the steps wrote."""
     return sorted(p for p, seen in after.items() if before.get(p) != seen)
 
 
@@ -137,22 +222,46 @@ def install_command(rev: str) -> list[str]:
     ]
 
 
-_CALL = (
-    "import json, sys; from ten_minute_version import build; "
-    "print('ten-minute-version from', build.__file__, flush=True); "
-    "getattr(build, sys.argv[1])(**json.loads(sys.argv[2]))"
-)
+# Run in the subprocess: each step gets the shared arguments its signature
+# takes, then its own; one the steps can't take at all is a mistake to stop on,
+# not to drop.
+_RUN_STEPS = """
+import inspect, json, sys
+from ten_minute_version import build
+print("ten-minute-version from", build.__file__, flush=True)
+shared, steps = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+taken = set()
+for name, own in steps:
+    taken |= set(inspect.signature(getattr(build, name)).parameters)
+unused = sorted(set(shared) - taken)
+if unused:
+    sys.exit(f"no step takes {unused}")
+for name, own in steps:
+    function = getattr(build, name)
+    takes = inspect.signature(function).parameters
+    kwargs = {k: v for k, v in shared.items() if k in takes} | own
+    print(f"=== {name}({kwargs})", flush=True)
+    function(**kwargs)
+"""
 
 
-def call_command(call: str, kwargs: Mapping) -> list[str]:
-    """The subprocess that runs `ten_minute_version.build.<call>(**kwargs)`."""
-    return [sys.executable, "-c", _CALL, call, json.dumps(kwargs)]
+def steps_command(steps: Sequence[Step], shared: Mapping) -> list[str]:
+    """The subprocess that runs the steps (`_RUN_STEPS`)."""
+    return [
+        sys.executable,
+        "-c",
+        _RUN_STEPS,
+        json.dumps(dict(shared)),
+        json.dumps([[name, dict(own)] for name, own in steps]),
+    ]
 
 
 async def _copy_down(client, bucket: str, key: str, dest: Path) -> int:
     """`key`, or every object under it if it ends in "/", to `dest` plus its
     key past the prefix, streamed in chunks: a chain-weeks season is up to a
-    GB, and sixteen of them at once in memory is more than a job has."""
+    GB, and many of them at once in memory is more than a job has. 64 at a
+    time, for the summaries: a league's are ~75,000 files of a few KB, and
+    each is a request."""
     keys = [key]
     if key.endswith("/"):
         keys = []
@@ -177,18 +286,16 @@ async def _copy_down(client, bucket: str, key: str, dest: Path) -> int:
     return len(keys)
 
 
-async def _copy_up(client, bucket: str, root: Path, files: Sequence[str], prefix: str):
+async def _copy_up(client, bucket: str, root: Path, keys: Mapping[str, str]):
     semaphore = asyncio.Semaphore(4)
 
-    async def put(relative: str) -> None:
+    async def put(relative: str, key: str) -> None:
         async with semaphore:
             await client.put_object(
-                Bucket=bucket,
-                Key=prefix + relative,
-                Body=(root / relative).read_bytes(),
+                Bucket=bucket, Key=key, Body=(root / relative).read_bytes()
             )
 
-    await asyncio.gather(*(put(f) for f in files))
+    await asyncio.gather(*(put(f, k) for f, k in keys.items()))
 
 
 def _threads() -> dict[str, str]:
@@ -204,7 +311,7 @@ def _threads() -> dict[str, str]:
 
 async def run(
     bucket: str,
-    call: str,
+    steps: Sequence[Step],
     league: str,
     kwargs: Mapping,
     run_name: str,
@@ -212,31 +319,36 @@ async def run(
     index: int | None = None,
     rev: str | None = None,
     extra: Mapping[str, str] | None = None,
+    to_work: bool = False,
 ) -> list[str]:
-    """One job: see the module's docstring. The staged keys, settings first."""
-    args = child_kwargs(kwargs, grid, index, league)
+    """One job: see the module's docstring. The keys it wrote, settings first."""
+    shared = child_kwargs(kwargs, grid, index, league)
     if rev:
         subprocess.run(install_command(rev), check=True)
     prefix = staging_prefix(run_name, index)
+    season = shared.get("season")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         async with get_session().create_client("s3") as client:
-            for key, local in inputs(league, call, extra).items():
+            for key, local in inputs(league, steps, season, extra).items():
                 found = await _copy_down(client, bucket, key, work / local)
                 logger.info("%d objects from %s", found, key)
                 if not found:
                     raise FileNotFoundError(f"nothing in s3://{bucket}/{key}")
         before = snapshot(work)
         environment = os.environ | _threads()
-        subprocess.run(call_command(call, args), cwd=work, env=environment, check=True)
+        subprocess.run(
+            steps_command(steps, shared), cwd=work, env=environment, check=True
+        )
         written = changed(before, snapshot(work))
+        keys = destinations(written, prefix, to_work)
         settings = {
-            "call": call,
-            "kwargs": args,
+            "steps": [[name, dict(own)] for name, own in steps],
+            "kwargs": shared,
             "rev": rev,
             "index": index,
             "finished": datetime.now(UTC).isoformat(),
-            "files": written,
+            "files": keys,
         }
         async with get_session().create_client("s3") as client:
             await client.put_object(
@@ -244,24 +356,25 @@ async def run(
                 Key=prefix + "settings.json",
                 Body=json.dumps(settings, indent=2).encode(),
             )
-            await _copy_up(client, bucket, work, written, prefix)
-    return [prefix + "settings.json", *(prefix + f for f in written)]
+            await _copy_up(client, bucket, work, keys)
+    return [prefix + "settings.json", *keys.values()]
 
 
 def job_command(
-    call: str,
+    steps: Sequence[Step],
     league: str,
     kwargs: Mapping,
     run_name: str,
     grid: Sequence[Mapping] | None = None,
     rev: str | None = None,
     extra: Mapping[str, str] | None = None,
+    to_work: bool = False,
 ) -> list[str]:
-    """The container command for a job that runs `call` (`jobs.py tmv`)."""
+    """The container command for a job that runs `steps` (`jobs.py tmv`)."""
     command = [
         "tmv",
-        "--call",
-        call,
+        "--steps",
+        json.dumps([[name, dict(own)] for name, own in steps]),
         "--league",
         league,
         "--run",
@@ -275,6 +388,8 @@ def job_command(
         command += ["--rev", rev]
     if extra:
         command += ["--extra", json.dumps(dict(extra))]
+    if to_work:
+        command += ["--to-work"]
     return command
 
 
@@ -296,8 +411,8 @@ def push_commands(bucket: str, league: str, checkout: Path) -> list[list[str]]:
     ]
 
 
-def default_run_name(call: str, league: str, now: datetime | None = None) -> str:
-    return f"{(now or datetime.now(UTC)):%Y%m%d-%H%M%S}-{call}-{league}"
+def default_run_name(what: str, league: str, now: datetime | None = None) -> str:
+    return f"{(now or datetime.now(UTC)):%Y%m%d-%H%M%S}-{what}-{league}"
 
 
 async def submit(
@@ -307,8 +422,10 @@ async def submit(
     name: str,
     size: int,
     dry_run: bool = False,
+    depends_on: Sequence[str] = (),
 ) -> str:
-    """Submit one job, an array of `size` if more than one; its job id."""
+    """Submit one job, an array of `size` if more than one, after `depends_on`
+    (an array's id waits for all its children); its job id."""
     from cassandra.batch import manifest
 
     request: dict = {
@@ -325,9 +442,11 @@ async def submit(
         request["containerOverrides"]["environment"].append(
             {"name": manifest.PINNED_INDEX_ENV_VAR, "value": "0"}
         )
+    if depends_on:
+        request["dependsOn"] = [{"jobId": job_id} for job_id in depends_on]
     if dry_run:
         print(json.dumps(request, indent=2))
-        return "dry-run"
+        return f"dry-run-{name}"
     async with get_session().create_client("batch") as client:
         response = await client.submit_job(**request)
     return response["jobId"]

@@ -9,6 +9,7 @@
     python jobs.py submit --league mens           # launch the whole DAG
     python jobs.py picks                          # email new Kalshi picks
     python jobs.py tmv_submit --call chain --league womens   # a TMV step
+    python jobs.py tmv_rebuild --league mens      # TMV's tables, from plays
 
 Every stage is independently runnable, which is the point: a job definition
 per stage means "re-publish mens without re-optimizing anything" is a job
@@ -880,26 +881,31 @@ class Jobs:
 
     def tmv(
         self,
-        call: str,
         league: str,
         run: str,
+        call: str | None = None,
+        steps: str | list | None = None,
         kwargs: str | dict | None = None,
         grid: str | list | None = None,
         rev: str | None = None,
         extra: str | dict | None = None,
+        to_work: bool = False,
         index: int | None = None,
     ) -> None:
-        """Run one ten-minute-version step (`ten_minute_version.build.<call>`)
-        on the work snapshot in s3, and stage what it writes under
-        `ten-minute-version/staging/<run>/` (`cassandra.tmv_job`). An array
-        child runs the grid's entry at its index over `--kwargs`. Submitted by
-        `tmv_submit`; runnable by hand with credentials, as any stage is."""
+        """Run ten-minute-version steps (`ten_minute_version.build`, `--call`
+        for one, `--steps` a JSON list of [name, kwargs] for several) on what
+        they read in s3, and stage what they write under
+        `ten-minute-version/staging/<run>/` -- the stints and chain-weeks
+        tables to the work snapshot instead with `--to-work`. An array child
+        runs the grid's entry at its index over `--kwargs`. See
+        `cassandra.tmv_job`. Submitted by `tmv_submit` and `tmv_rebuild`;
+        runnable by hand with credentials, as any stage is."""
         from cassandra import tmv_job
 
-        staged = asyncio.run(
+        written = asyncio.run(
             tmv_job.run(
                 _bucket(),
-                call,
+                _tmv_steps(call, steps),
                 league,
                 _json_arg(kwargs) or {},
                 run,
@@ -907,19 +913,23 @@ class Jobs:
                 index=manifest.array_index(index) if grid else None,
                 rev=rev,
                 extra=_json_arg(extra),
+                to_work=to_work,
             )
         )
-        for key in staged:
-            print(f"staged s3://{_bucket()}/{key}")
+        for key in written:
+            print(f"wrote s3://{_bucket()}/{key}")
 
     def tmv_submit(
         self,
-        call: str,
         league: str,
+        call: str | None = None,
+        steps: str | list | None = None,
         kwargs: str | dict | None = None,
         grid: str | list | None = None,
         rev: str | None = None,
         extra: str | dict | None = None,
+        to_work: bool = False,
+        depends_on: list[str] | str | None = None,
         run: str | None = None,
         dry_run: bool = False,
         job_queue: str | None = None,
@@ -929,31 +939,96 @@ class Jobs:
         of `--grid` (a JSON list of keyword arguments, each over `--kwargs`).
         `--rev` runs a ten-minute-version commit instead of the pinned one;
         `--extra` is a JSON map of more s3 keys to copy down (key -> path in
-        the work dir). See `cassandra.tmv_job`."""
+        the work dir); `--depends-on` waits for other jobs (comma-separated
+        ids). See `cassandra.tmv_job`."""
         from cassandra import tmv_job
 
         parsed = _json_arg(grid)
-        name = run or tmv_job.default_run_name(call, league)
-        command = tmv_job.job_command(
-            call,
-            league,
-            _json_arg(kwargs) or {},
-            name,
-            grid=parsed,
-            rev=rev,
-            extra=_json_arg(extra),
-        )
+        chosen = _tmv_steps(call, steps)
+        name = run or tmv_job.default_run_name(chosen[-1][0], league)
         job_id = asyncio.run(
             tmv_job.submit(
                 _job_definition("TMV", job_definition),
                 job_queue or _default_queue(),
-                command,
-                f"cassandra-tmv-{call.replace('_', '-')}-{league}",
+                tmv_job.job_command(
+                    chosen,
+                    league,
+                    _json_arg(kwargs) or {},
+                    name,
+                    grid=parsed,
+                    rev=rev,
+                    extra=_json_arg(extra),
+                    to_work=to_work,
+                ),
+                f"cassandra-tmv-{chosen[-1][0].replace('_', '-')}-{league}",
                 len(parsed) if parsed else 1,
                 dry_run,
+                _as_list(depends_on) or (),
             )
         )
         print(f"{job_id}  run {name}: s3://{_bucket()}/{tmv_job.STAGING_PREFIX}{name}/")
+
+    def tmv_rebuild(
+        self,
+        league: list[str] | str | None = None,
+        first: int = 2013,
+        last: int = 2025,
+        weeks: int = 24,
+        rev: str | None = None,
+        dry_run: bool = False,
+        job_queue: str | None = None,
+        job_definition: str | None = None,
+    ) -> None:
+        """Rebuild a league's work snapshot from endgame's plays and summaries:
+        an array of one child per season from `first` to `last` making its
+        stints, context, estimated, events and minutes tables, then one job,
+        after all of them, rating every season and caching the chain's
+        `weeks` weeks. Both write to the work snapshot, which the other `tmv`
+        jobs read; nothing live reads it. Prints each job's id."""
+        from cassandra import tmv_job
+
+        definition = _job_definition("TMV", job_definition)
+        queue = job_queue or _default_queue()
+        for one in _as_list(league) or ["mens", "womens"]:
+            name = tmv_job.default_run_name("rebuild", one)
+            seasons = [{"season": s} for s in range(first, last + 1)]
+            tables = asyncio.run(
+                tmv_job.submit(
+                    definition,
+                    queue,
+                    tmv_job.job_command(
+                        tmv_job.SEASON_STEPS,
+                        one,
+                        {},
+                        f"{name}-seasons",
+                        grid=seasons,
+                        rev=rev,
+                        to_work=True,
+                    ),
+                    f"cassandra-tmv-seasons-{one}",
+                    len(seasons),
+                    dry_run,
+                )
+            )
+            chain = asyncio.run(
+                tmv_job.submit(
+                    definition,
+                    queue,
+                    tmv_job.job_command(
+                        tmv_job.league_steps(first, last, weeks),
+                        one,
+                        {},
+                        f"{name}-chain-weeks",
+                        rev=rev,
+                        to_work=True,
+                    ),
+                    f"cassandra-tmv-chain-weeks-{one}",
+                    1,
+                    dry_run,
+                    (tables,),
+                )
+            )
+            print(f"{one}: seasons {tables} ({len(seasons)}), then chain weeks {chain}")
 
     def tmv_push(
         self,
@@ -1156,6 +1231,15 @@ def _as_list(value: list[str] | str | None) -> list[str] | None:
     if isinstance(value, str):
         return [value]
     return list(value)
+
+
+def _tmv_steps(call: str | None, steps) -> list:
+    """`tmv`'s steps: `--steps` as given, or `--call` as a step of one."""
+    if (call is None) == (steps is None):
+        raise SystemExit("pass one of --call or --steps")
+    if call is not None:
+        return [(call, {})]
+    return [(name, own) for name, own in _json_arg(steps)]
 
 
 def _json_arg(value):
