@@ -303,8 +303,11 @@ module "player_ratings" {
 #
 # Two vCPUs, the shape every other definition here uses, and memory for the
 # heaviest: a mens backfill peaked at ~9 GB virtual on a laptop. 14336 MiB
-# places on an m*.xlarge (16 GiB less the agent's share). Two retries, since a
-# spot reclaim of a four-hour backfill should cost a rerun, not a person.
+# places on an m*.xlarge (16 GiB less the agent's share). Five attempts, all
+# told: `retry_attempts` counts the first, and on 2026-12-02 both backfills lost
+# their first instance to a spot reclaim within 15 minutes, leaving each one more
+# reclaim from failing -- and its kit, waiting on it, with it. A reclaim should
+# cost a rerun, not a person.
 module "tmv" {
   source = "git::https://github.com/NathanDeMaria/aws-batch-optimization.git//infra/modules/batch_job?ref=main"
 
@@ -314,7 +317,7 @@ module "tmv" {
   execution_role_arn = local.shared.batch_execution_role_arn
   job_role_arn       = aws_iam_role.job.arn
   memory             = var.tmv_memory
-  retry_attempts     = 2
+  retry_attempts     = 5
   timeout_seconds    = var.tmv_timeout_seconds
 
   environment_variables = local.job_environment
