@@ -281,3 +281,95 @@ def test_a_rebuild_child_writes_its_tables_to_the_snapshot(monkeypatch):
     )
     assert f"{WORK}{table}" in s3.put
     assert "ten-minute-version/staging/r2/0/out/checks.txt" in s3.put
+
+
+def test_a_step_that_takes_a_checkpoint_gets_one_under_the_save_dir(tmp_path):
+    package = tmp_path / "fake" / "ten_minute_version"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "build.py").write_text(
+        "import pathlib\n"
+        "def saves(league, checkpoint=None):\n"
+        "    pathlib.Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)\n"
+        "    pathlib.Path(checkpoint).write_text(league)\n"
+        "def plain(league):\n"
+        "    pass\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "fake")}
+    work = tmp_path / "work"
+    work.mkdir()
+    command = tmv_job.steps_command([("plain", {}), ("saves", {})], {"league": "m"})
+    subprocess.run(command, cwd=work, env=env, check=True)
+    assert (work / "checkpoint" / "1-saves.pkl").read_text() == "m"
+
+
+class _SavesS3(_FakeS3):
+    def __init__(self, held=None):
+        super().__init__()
+        self.put.update(held or {})
+        self.deleted: list[str] = []
+
+    async def list_objects_v2(self, Bucket, Prefix):
+        return {"Contents": [{"Key": k} for k in self.put if k.startswith(Prefix)]}
+
+    async def delete_object(self, Bucket, Key):
+        self.deleted.append(Key)
+
+
+def _saves_s3(monkeypatch, s3):
+    class _Session:
+        def create_client(self, name):
+            return s3
+
+    async def copy_down(client, bucket, key, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(s3.put.get(key, b"input"))
+        return 1
+
+    monkeypatch.setattr(tmv_job, "get_session", lambda: _Session())
+    monkeypatch.setattr(tmv_job, "_copy_down", copy_down)
+
+
+def test_saves_come_back_from_the_temp_bucket_and_go_up_when_they_change(
+    tmp_path, monkeypatch
+):
+    prefix = "cassandra/checkpoints/tmv-job-1/"
+    s3 = _SavesS3({prefix + "0-team_ratings.pkl": b"season 2019"})
+    _saves_s3(monkeypatch, s3)
+    saves = tmv_job.Saves(tmp_path, "temp", prefix)
+    assert asyncio.run(saves.restore()) == ["0-team_ratings.pkl"]
+    save = tmp_path / "checkpoint" / "0-team_ratings.pkl"
+    assert save.read_bytes() == b"season 2019"
+    s3.put.clear()
+    asyncio.run(saves.sync())
+    assert s3.put == {}  # nothing changed since the restore
+    save.write_bytes(b"season 2020")
+    (tmp_path / "checkpoint" / "0-team_ratings.pkl.partial").write_bytes(b"half")
+    asyncio.run(saves.sync())
+    assert s3.put == {prefix + "0-team_ratings.pkl": b"season 2020"}
+
+
+def test_a_finished_job_clears_its_saves_and_never_stages_them(monkeypatch):
+    s3 = _SavesS3()
+    _saves_s3(monkeypatch, s3)
+    monkeypatch.setenv("AWS_BATCH_JOB_ID", "abc:3")
+    monkeypatch.setenv("CASSANDRA_TEMP_BUCKET", "temp")
+    monkeypatch.setattr(
+        tmv_job, "steps_command", _writes("checkpoint/0-team_ratings.pkl", "out/x.csv")
+    )
+    monkeypatch.setattr(tmv_job, "_SYNC_SECONDS", 0)
+    written = asyncio.run(
+        tmv_job.run("bucket", [("team_ratings", {})], "mens", {}, "r3")
+    )
+    assert not any("checkpoint" in key for key in written)
+    assert "ten-minute-version/staging/r3/out/x.csv" in written
+    save = "cassandra/checkpoints/tmv-abc-3/0-team_ratings.pkl"
+    assert save in s3.put  # synced while the steps ran
+    assert s3.deleted == [save]
+
+
+def test_only_a_season_steps_job_reads_just_its_season():
+    assert tmv_job.by_season(tmv_job.SEASON_STEPS)
+    # a kit names its season, and reads every season before it
+    assert not tmv_job.by_season([("live_kit", {})])
+    assert not tmv_job.by_season([("stints", {}), ("chain_weeks", {})])

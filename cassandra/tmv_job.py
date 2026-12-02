@@ -93,8 +93,22 @@ SEASON_STEPS: tuple[Step, ...] = tuple(
     (name, {}) for name in ("stints", "context", "estimated", "events", "minutes")
 )
 
+_SEASON_STEP_NAMES = frozenset(name for name, _ in SEASON_STEPS)
+
 _CONCURRENCY = 64
+
+# Where a step's saves go in the work dir, and how often `run` copies them to
+# the temp bucket while the steps run.
+CHECKPOINT_DIR = "checkpoint/"
+_SYNC_SECONDS = 60
 _CHUNK = 8 * 1024 * 1024
+
+
+def by_season(steps: Sequence[Step]) -> bool:
+    """Whether a job's inputs are its season's alone: only when every step
+    builds one season's tables (`SEASON_STEPS`). A `live_kit` names a season
+    too, and reads every one before it."""
+    return all(name in _SEASON_STEP_NAMES for name, _ in steps)
 
 
 def league_steps(first: int, last: int, weeks: int = 24) -> tuple[Step, ...]:
@@ -224,7 +238,8 @@ def install_command(rev: str) -> list[str]:
 
 # Run in the subprocess: each step gets the shared arguments its signature
 # takes, then its own; one the steps can't take at all is a mistake to stop on,
-# not to drop.
+# not to drop. A step that takes a `checkpoint` (`team_ratings`) saves under
+# `checkpoint/`, which `run` keeps in the temp bucket for a retry.
 _RUN_STEPS = """
 import inspect, json, sys
 from ten_minute_version import build
@@ -236,10 +251,12 @@ for name, own in steps:
 unused = sorted(set(shared) - taken)
 if unused:
     sys.exit(f"no step takes {unused}")
-for name, own in steps:
+for number, (name, own) in enumerate(steps):
     function = getattr(build, name)
     takes = inspect.signature(function).parameters
     kwargs = {k: v for k, v in shared.items() if k in takes} | own
+    if "checkpoint" in takes and "checkpoint" not in kwargs:
+        kwargs["checkpoint"] = f"checkpoint/{number}-{name}.pkl"
     print(f"=== {name}({kwargs})", flush=True)
     function(**kwargs)
 """
@@ -309,6 +326,84 @@ def _threads() -> dict[str, str]:
     }
 
 
+class Saves:
+    """A job's step saves (`CHECKPOINT_DIR`), kept in the temp bucket under
+    `cassandra/checkpoints/tmv-<job id>/`, beside the searches' saves
+    (`cassandra.checkpoint`): a retry is the same job id, so it finds what the
+    reclaimed attempt saved. The temp bucket expires everything after a week,
+    so a job that spends every attempt leaves nothing lasting; one that
+    finishes clears its own."""
+
+    def __init__(self, work: Path, bucket: str, prefix: str) -> None:
+        self._dir = work / CHECKPOINT_DIR
+        self._bucket = bucket
+        self._prefix = prefix
+        self._synced: dict[str, tuple[int, int]] = {}
+
+    @classmethod
+    def for_this_job(cls, work: Path) -> Saves | None:
+        """The job's saves, or None outside Batch (no job id), as for a search."""
+        from cassandra.checkpoint import CHECKPOINT_PREFIX
+        from cassandra.constants import temp_bucket
+
+        job_id = os.environ.get("AWS_BATCH_JOB_ID")
+        if not job_id:
+            return None
+        safe = job_id.replace(":", "-")
+        return cls(work, temp_bucket(), f"{CHECKPOINT_PREFIX}tmv-{safe}/")
+
+    async def _names(self, client) -> list[str]:
+        response = await client.list_objects_v2(
+            Bucket=self._bucket, Prefix=self._prefix
+        )
+        return [
+            o["Key"].removeprefix(self._prefix) for o in response.get("Contents", [])
+        ]
+
+    async def restore(self) -> list[str]:
+        """Copy down what an earlier attempt saved; the names it found."""
+        self._dir.mkdir(parents=True, exist_ok=True)
+        async with get_session().create_client("s3") as client:
+            names = await self._names(client)
+            for name in names:
+                await _copy_down(
+                    client, self._bucket, self._prefix + name, self._dir / name
+                )
+        self._synced = snapshot(self._dir)
+        return names
+
+    async def sync(self) -> None:
+        """Copy up every save that's new or changed since the last sync; a
+        half-written one (`.partial`) waits for its rename."""
+        if not self._dir.exists():
+            return
+        now = snapshot(self._dir)
+        fresh = [n for n in changed(self._synced, now) if not n.endswith(".partial")]
+        if not fresh:
+            return
+        async with get_session().create_client("s3") as client:
+            for name in fresh:
+                await client.put_object(
+                    Bucket=self._bucket,
+                    Key=self._prefix + name,
+                    Body=(self._dir / name).read_bytes(),
+                )
+                self._synced[name] = now[name]
+                print(f"saved {name} for a retry", flush=True)
+
+    async def clear(self) -> None:
+        """Drop the saves once the steps have finished; a failure is printed,
+        not raised -- the temp bucket expires what this leaves."""
+        try:
+            async with get_session().create_client("s3") as client:
+                for name in await self._names(client):
+                    await client.delete_object(
+                        Bucket=self._bucket, Key=self._prefix + name
+                    )
+        except Exception as error:  # noqa: BLE001
+            print(f"could not clear the saves under {self._prefix}: {error}")
+
+
 async def run(
     bucket: str,
     steps: Sequence[Step],
@@ -326,7 +421,7 @@ async def run(
     if rev:
         subprocess.run(install_command(rev), check=True)
     prefix = staging_prefix(run_name, index)
-    season = shared.get("season")
+    season = shared.get("season") if by_season(steps) else None
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         async with get_session().create_client("s3") as client:
@@ -335,12 +430,30 @@ async def run(
                 logger.info("%d objects from %s", found, key)
                 if not found:
                     raise FileNotFoundError(f"nothing in s3://{bucket}/{key}")
+        saves = Saves.for_this_job(work)
+        if saves is not None:
+            restored = await saves.restore()
+            if restored:
+                print(f"resuming from {restored}", flush=True)
         before = snapshot(work)
         environment = os.environ | _threads()
-        subprocess.run(
-            steps_command(steps, shared), cwd=work, env=environment, check=True
-        )
-        written = changed(before, snapshot(work))
+        command = steps_command(steps, shared)
+        process = subprocess.Popen(command, cwd=work, env=environment)
+        while process.poll() is None:
+            await asyncio.sleep(_SYNC_SECONDS if saves is not None else 1)
+            if saves is not None:
+                await saves.sync()
+        if process.returncode:
+            if saves is not None:
+                await saves.sync()
+            raise subprocess.CalledProcessError(process.returncode, command)
+        if saves is not None:
+            await saves.clear()
+        written = [
+            f
+            for f in changed(before, snapshot(work))
+            if not f.startswith(CHECKPOINT_DIR)
+        ]
         keys = destinations(written, prefix, to_work)
         settings = {
             "steps": [[name, dict(own)] for name, own in steps],
