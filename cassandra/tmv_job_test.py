@@ -161,7 +161,7 @@ def test_the_job_command_round_trips_through_the_containers_flags():
     assert json.loads(flags["--steps"]) == [["chain", {}]]
     assert flags["--run"] == "r1" and flags["--league"] == "womens"
     assert json.loads(flags["--kwargs"]) == {"write_ratings": False}
-    assert json.loads(flags["--grid"]) == [{"gap": 1}, {"gap": 3}]
+    assert flags["--grid-key"] == "ten-minute-version/staging/r1/grid.json"
     assert flags["--rev"] == "abc"
     assert json.loads(flags["--extra"]) == {"k": "team-ratings/x.csv"}
 
@@ -373,3 +373,34 @@ def test_only_a_season_steps_job_reads_just_its_season():
     # a kit names its season, and reads every season before it
     assert not tmv_job.by_season([("live_kit", {})])
     assert not tmv_job.by_season([("stints", {}), ("chain_weeks", {})])
+
+
+def test_a_grid_is_staged_for_its_children_to_read(monkeypatch):
+    class _Body:
+        def __init__(self, data):
+            self.data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def read(self):
+            return self.data
+
+    class _GridS3(_FakeS3):
+        async def get_object(self, Bucket, Key):
+            return {"Body": _Body(self.put[Key])}
+
+    s3 = _GridS3()
+
+    class _Session:
+        def create_client(self, name):
+            return s3
+
+    monkeypatch.setattr(tmv_job, "get_session", lambda: _Session())
+    grid = [{"gap": 1}, {"gap": 3, "box_sd": 2.5}]
+    key = asyncio.run(tmv_job.stage_grid("b", "r9", grid))
+    assert key == "ten-minute-version/staging/r9/grid.json"
+    assert asyncio.run(tmv_job.read_grid("b", key)) == grid

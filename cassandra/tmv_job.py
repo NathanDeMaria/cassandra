@@ -500,7 +500,9 @@ def job_command(
         json.dumps(dict(kwargs)),
     ]
     if grid:
-        command += ["--grid", json.dumps([dict(g) for g in grid])]
+        # By key, not inline: Batch caps a job's container overrides at 8,192
+        # bytes, and a 40-point grid of nine settings is nearly that alone.
+        command += ["--grid-key", grid_key(run_name)]
     if rev:
         command += ["--rev", rev]
     if extra:
@@ -508,6 +510,28 @@ def job_command(
     if to_work:
         command += ["--to-work"]
     return command
+
+
+def grid_key(run_name: str) -> str:
+    """Where a run's grid is staged for its children to read."""
+    return f"{STAGING_PREFIX}{run_name}/grid.json"
+
+
+async def stage_grid(bucket: str, run_name: str, grid: Sequence[Mapping]) -> str:
+    """Put a run's grid where its children read it (`grid_key`); the key."""
+    key = grid_key(run_name)
+    async with get_session().create_client("s3") as client:
+        await client.put_object(
+            Bucket=bucket, Key=key, Body=json.dumps([dict(g) for g in grid]).encode()
+        )
+    return key
+
+
+async def read_grid(bucket: str, key: str) -> list[dict]:
+    async with get_session().create_client("s3") as client:
+        response = await client.get_object(Bucket=bucket, Key=key)
+        async with response["Body"] as stream:
+            return json.loads(await stream.read())
 
 
 def push_commands(bucket: str, league: str, checkout: Path) -> list[list[str]]:
