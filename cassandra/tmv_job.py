@@ -95,6 +95,10 @@ SEASON_STEPS: tuple[Step, ...] = tuple(
 
 _SEASON_STEP_NAMES = frozenset(name for name, _ in SEASON_STEPS)
 
+# What a season's tables need: a few GB at most (women's 2013 took under one
+# locally), so the rebuild's children ask for this, not the definition's 14 GiB.
+SEASON_MEMORY = 6144
+
 _CONCURRENCY = 64
 
 # Where a step's saves go in the work dir, and how often `run` copies them to
@@ -536,9 +540,11 @@ async def submit(
     size: int,
     dry_run: bool = False,
     depends_on: Sequence[str] = (),
+    memory: int | None = None,
 ) -> str:
     """Submit one job, an array of `size` if more than one, after `depends_on`
-    (an array's id waits for all its children); its job id."""
+    (an array's id waits for all its children), at `memory` MiB if given;
+    its job id."""
     from cassandra.batch import manifest
 
     request: dict = {
@@ -557,6 +563,13 @@ async def submit(
         )
     if depends_on:
         request["dependsOn"] = [{"jobId": job_id} for job_id in depends_on]
+    if memory:
+        # Less than the definition's 14 GiB, for a step that needs less: a
+        # chain test is 4-7 GB, and at 14 GiB each job holds a whole m*.xlarge,
+        # four at a time on the queue's 16 vCPUs.
+        request["containerOverrides"]["resourceRequirements"] = [
+            {"type": "MEMORY", "value": str(memory)}
+        ]
     if dry_run:
         print(json.dumps(request, indent=2))
         return f"dry-run-{name}"
