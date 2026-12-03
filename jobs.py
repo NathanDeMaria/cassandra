@@ -930,6 +930,7 @@ class Jobs:
         extra: str | dict | None = None,
         to_work: bool = False,
         depends_on: list[str] | str | None = None,
+        memory: int | None = None,
         run: str | None = None,
         dry_run: bool = False,
         job_queue: str | None = None,
@@ -940,7 +941,9 @@ class Jobs:
         `--rev` runs a ten-minute-version commit instead of the pinned one;
         `--extra` is a JSON map of more s3 keys to copy down (key -> path in
         the work dir); `--depends-on` waits for other jobs (comma-separated
-        ids). See `cassandra.tmv_job`."""
+        ids); `--memory` asks for that many MiB instead of the definition's
+        14336, so more jobs fit at once (a chain test needs 4096 womens,
+        8192 mens). See `cassandra.tmv_job`."""
         from cassandra import tmv_job
 
         parsed = _json_arg(grid)
@@ -964,6 +967,7 @@ class Jobs:
                 len(parsed) if parsed else 1,
                 dry_run,
                 _as_list(depends_on) or (),
+                memory,
             )
         )
         print(f"{job_id}  run {name}: s3://{_bucket()}/{tmv_job.STAGING_PREFIX}{name}/")
@@ -1008,6 +1012,7 @@ class Jobs:
                     f"cassandra-tmv-seasons-{one}",
                     len(seasons),
                     dry_run,
+                    memory=tmv_job.SEASON_MEMORY,
                 )
             )
             chain = asyncio.run(
@@ -1029,6 +1034,21 @@ class Jobs:
                 )
             )
             print(f"{one}: seasons {tables} ({len(seasons)}), then chain weeks {chain}")
+
+    def tmv_summary(
+        self, run: str, league: str, holdout: int = 2022, base: int | None = 0
+    ) -> None:
+        """Score every child of a chain grid staged under `run` -- weeks 1-10
+        rmse before and from `holdout`, week 0, non-conference, the power
+        miss, and each child's mse change against child `base` -- and write
+        the table to the run's `summary.csv` (`cassandra.tmv_search`)."""
+        import pandas as pd
+
+        from cassandra import tmv_search
+
+        table = asyncio.run(tmv_search.summarize(_bucket(), run, league, holdout, base))
+        with pd.option_context("display.width", 250, "display.max_columns", 40):
+            print(table.sort_values("rmse_train").round(4).to_string())
 
     def tmv_push(
         self,
