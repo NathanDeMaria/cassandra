@@ -887,6 +887,7 @@ class Jobs:
         steps: str | list | None = None,
         kwargs: str | dict | None = None,
         grid: str | list | None = None,
+        grid_key: str | None = None,
         rev: str | None = None,
         extra: str | dict | None = None,
         to_work: bool = False,
@@ -902,6 +903,8 @@ class Jobs:
         runnable by hand with credentials, as any stage is."""
         from cassandra import tmv_job
 
+        if grid_key:
+            grid = asyncio.run(tmv_job.read_grid(_bucket(), grid_key))
         written = asyncio.run(
             tmv_job.run(
                 _bucket(),
@@ -949,6 +952,8 @@ class Jobs:
         parsed = _json_arg(grid)
         chosen = _tmv_steps(call, steps)
         name = run or tmv_job.default_run_name(chosen[-1][0], league)
+        if parsed and not dry_run:
+            asyncio.run(tmv_job.stage_grid(_bucket(), name, parsed))
         job_id = asyncio.run(
             tmv_job.submit(
                 _job_definition("TMV", job_definition),
@@ -996,6 +1001,8 @@ class Jobs:
         for one in _as_list(league) or ["mens", "womens"]:
             name = tmv_job.default_run_name("rebuild", one)
             seasons = [{"season": s} for s in range(first, last + 1)]
+            if not dry_run:
+                asyncio.run(tmv_job.stage_grid(_bucket(), f"{name}-seasons", seasons))
             tables = asyncio.run(
                 tmv_job.submit(
                     definition,
