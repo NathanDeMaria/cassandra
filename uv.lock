@@ -320,7 +320,7 @@ fit = [
     { name = "numba", specifier = ">=0.68.0,<0.69" },
     { name = "pyarrow", specifier = ">=26.0" },
     { name = "scikit-learn", specifier = ">=1.8.0,<2" },
-    { name = "ten-minute-version", git = "https://github.com/NathanDeMaria/ten-minute-version.git?rev=e7cf9a458e473058d4eda655ca6cb866251ff298" },
+    { name = "ten-minute-version", git = "https://github.com/NathanDeMaria/ten-minute-version.git?rev=d53a7d9f64ba69111fc4b034d1aff24b13daddf7" },
 ]
 
 [[package]]
@@ -1773,7 +1773,7 @@ wheels = [
 [[package]]
 name = "ten-minute-version"
 version = "0.1.0"
-source = { git = "https://github.com/NathanDeMaria/ten-minute-version.git?rev=e7cf9a458e473058d4eda655ca6cb866251ff298#e7cf9a458e473058d4eda655ca6cb866251ff298" }
+source = { git = "https://github.com/NathanDeMaria/ten-minute-version.git?rev=d53a7d9f64ba69111fc4b034d1aff24b13daddf7#d53a7d9f64ba69111fc4b034d1aff24b13daddf7" }
 dependencies = [
     { name = "call-it-what-you-want" },
     { name = "numpy" },
